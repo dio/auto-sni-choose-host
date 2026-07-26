@@ -1,0 +1,82 @@
+static_resources:
+  listeners:
+    - name: shared_address_local
+      address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 10001
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: shared_address_auto_sni
+                route_config:
+                  name: shared_address_local
+                  virtual_hosts:
+                    - name: shared_address_local
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            prefix: /
+                          route:
+                            cluster: shared_address_auto_sni
+                            timeout: 15s
+                            host_rewrite_header: x-target-host
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: shared_address_auto_sni
+      connect_timeout: 5s
+      lb_policy: CLUSTER_PROVIDED
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            max_requests_per_connection: 1
+          explicit_http_config:
+            http_protocol_options: {}
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          auto_host_sni: true
+          auto_sni_san_validation: true
+          common_tls_context:
+            validation_context:
+              trusted_ca:
+                filename: "@SHARED_ADDRESS_CA@"
+      cluster_type:
+        name: envoy.clusters.dynamic_modules
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_modules.v3.ClusterConfig
+          dynamic_module_config:
+            name: auto_sni_choose_host
+          cluster_name: auto-sni-choose-host
+          cluster_config:
+            "@type": type.googleapis.com/google.protobuf.StringValue
+            value: |
+              {
+                "header_name": "x-target-host",
+                "default": "service-a.test",
+                "incremental_add": true,
+                "hosts": [
+                  {
+                    "name": "service-a.test",
+                    "address": "127.0.0.1:18443",
+                    "hostname": "service-a.test"
+                  },
+                  {
+                    "name": "service-b.test",
+                    "address": "127.0.0.1:18443",
+                    "hostname": "service-b.test"
+                  }
+                ]
+              }
+admin:
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: 19001

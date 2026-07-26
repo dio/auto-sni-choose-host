@@ -12,9 +12,10 @@ import (
 const ClusterName = "auto-sni-choose-host"
 
 type Config struct {
-	HeaderName string       `json:"header_name"`
-	Default    string       `json:"default"`
-	Hosts      []HostConfig `json:"hosts"`
+	HeaderName     string       `json:"header_name"`
+	Default        string       `json:"default"`
+	IncrementalAdd bool         `json:"incremental_add"`
+	Hosts          []HostConfig `json:"hosts"`
 }
 
 type HostConfig struct {
@@ -47,46 +48,49 @@ type configFactory struct {
 	config parsedConfig
 }
 
-func (f configFactory) NewCluster(_ up.ClusterHandle) up.Cluster {
-	return &cluster{config: f.config}
+func (f configFactory) NewCluster(handle up.ClusterHandle) up.Cluster {
+	return &cluster{
+		config: f.config,
+		hosts:  up.NewHostSet[string](handle),
+	}
 }
 
 func (configFactory) Close() {}
 
 type parsedConfig struct {
-	headerName string
-	defaultKey string
-	byName     map[string]endpoint
+	headerName     string
+	defaultKey     string
+	incrementalAdd bool
+	byName         map[string]endpoint
 }
 
 type cluster struct {
 	config parsedConfig
+	hosts  *up.HostSet[string]
 }
 
 func (c *cluster) Init(h up.ClusterHandle) {
-	specs := make([]up.HostSpec, 0, len(c.config.byName))
-	for _, ep := range c.config.byName {
-		specs = append(specs, up.HostSpec{
-			Address:  ep.address,
-			Hostname: ep.hostname,
-			Weight:   1,
-		})
+	if c.config.incrementalAdd {
+		c.hosts.Apply(c.config.hostSnapshot(c.config.defaultKey))
+	} else {
+		c.hosts.Apply(c.config.hostSnapshot())
 	}
 
-	hosts := h.AddHosts(specs)
-	for _, host := range hosts {
-		h.UpdateHostHealth(host, up.HostHealthy)
-	}
 	h.PreInitComplete()
 }
 
 func (c *cluster) NewClusterLB() up.ClusterLB {
-	return &clusterLB{config: c.config}
+	return &clusterLB{config: c.config, hosts: c.hosts}
 }
 
-func (*cluster) ServerInitialized(up.ClusterHandle) {}
-func (*cluster) DrainStarted(up.ClusterHandle)      {}
-func (*cluster) Close()                             {}
+func (c *cluster) ServerInitialized(up.ClusterHandle) {
+	if c.config.incrementalAdd {
+		c.hosts.Apply(c.config.hostSnapshot())
+	}
+}
+
+func (*cluster) DrainStarted(up.ClusterHandle) {}
+func (*cluster) Close()                        {}
 
 func (*cluster) Shutdown(_ up.ClusterHandle, done func()) {
 	done()
@@ -96,9 +100,10 @@ type clusterLB struct {
 	up.EmptyClusterLB
 
 	config parsedConfig
+	hosts  *up.HostSet[string]
 }
 
-func (lb *clusterLB) ChooseHost(h up.ClusterLBHandle, ctx up.ClusterLBContext) (up.HostPtr, *up.ClusterLBCompletion) {
+func (lb *clusterLB) ChooseHost(_ up.ClusterLBHandle, ctx up.ClusterLBContext) (up.HostPtr, *up.ClusterLBCompletion) {
 	target := lb.config.defaultKey
 	if value, ok := ctx.GetHeader(lb.config.headerName); ok {
 		value = normalizeKey(value)
@@ -107,13 +112,12 @@ func (lb *clusterLB) ChooseHost(h up.ClusterLBHandle, ctx up.ClusterLBContext) (
 		}
 	}
 
-	ep, ok := lb.config.byName[target]
-	if !ok {
-		ep = lb.config.byName[lb.config.defaultKey]
+	if _, ok := lb.config.byName[target]; !ok {
+		target = lb.config.defaultKey
 	}
 
-	host := h.FindHostByAddress(ep.address)
-	if host == nil {
+	host, ok := lb.hosts.Get(target)
+	if !ok {
 		return nil, nil
 	}
 	return host, nil
@@ -152,10 +156,31 @@ func parseConfig(raw []byte) (parsedConfig, error) {
 	}
 
 	return parsedConfig{
-		headerName: strings.ToLower(cfg.HeaderName),
-		defaultKey: defaultKey,
-		byName:     byName,
+		headerName:     strings.ToLower(cfg.HeaderName),
+		defaultKey:     defaultKey,
+		incrementalAdd: cfg.IncrementalAdd,
+		byName:         byName,
 	}, nil
+}
+
+func (c parsedConfig) hostSnapshot(names ...string) up.HostSnapshot[string] {
+	if len(names) == 0 {
+		names = make([]string, 0, len(c.byName))
+		for name := range c.byName {
+			names = append(names, name)
+		}
+	}
+
+	snapshot := make(up.HostSnapshot[string], len(names))
+	for _, name := range names {
+		ep := c.byName[name]
+		snapshot[name] = up.HostSpec{
+			Address:  ep.address,
+			Hostname: ep.hostname,
+			Weight:   1,
+		}
+	}
+	return snapshot
 }
 
 func parseHost(host HostConfig) (endpoint, error) {
