@@ -68,7 +68,6 @@ download-shared-address-envoy:
 
 run: build config download-envoy
 	ENVOY_DYNAMIC_MODULES_SEARCH_PATH="$(CURDIR)/.bin" \
-	GODEBUG=cgocheck=0 \
 	"$(ENVOY_BIN)" -c .bin/envoy.yaml --component-log-level dynamic_modules:info
 
 run-shared-address-upstream:
@@ -79,7 +78,6 @@ run-shared-address-upstream:
 
 run-shared-address-envoy: build shared-address-config download-shared-address-envoy
 	ENVOY_DYNAMIC_MODULES_SEARCH_PATH="$(CURDIR)/.bin" \
-	GODEBUG=cgocheck=0 \
 	"$(SHARED_ADDRESS_ENVOY_BIN)" -c .bin/shared-address-envoy.yaml \
 		--component-log-level dynamic_modules:info
 

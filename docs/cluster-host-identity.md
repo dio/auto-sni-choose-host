@@ -14,7 +14,7 @@ The ownership boundary is:
 | Stable logical endpoint keys | Priority-set publication to workers |
 | Membership reconciliation | Connection pools and connections |
 | Priority, locality, weight, metadata, and health inputs | TLS transport sockets |
-| Load-balancing and exact `HostPtr` selection | Statistics and lifecycle integration |
+| Load-balancing and exact host-handle selection | Statistics and lifecycle integration |
 
 The cluster uses `CLUSTER_PROVIDED` because the module, rather than an Envoy load-balancing policy,
 chooses the exact host.
@@ -57,7 +57,7 @@ The two entries can require different SNI, SAN validation, metadata, health, or 
 They therefore need distinct runtime `Host` objects even though their socket addresses match.
 
 The hostname-aware dynamic-module ABI creates an independent host for each input and returns its
-exact `HostPtr`. A module using this mode must retain those pointers and use its own stable logical
+exact host handle. A module using this mode must retain those handles and use its own stable logical
 keys for reconciliation.
 
 Envoy's cross-priority host map remains keyed by address and can represent only one host for a
@@ -78,8 +78,8 @@ zero or more addresses and owns a target-local address-to-host map:
 
 ```text
 configured DNS target
-  +-- resolved address -> HostPtr
-  +-- resolved address -> HostPtr
+  +-- resolved address -> host handle
+  +-- resolved address -> host handle
 ```
 
 The target's logical hostname is copied to every host created from its DNS answers. Two configured
@@ -94,7 +94,7 @@ Logical DNS retains one logical host and changes the address used by that host a
 change. It is appropriate when logical identity matters but the cluster does not expose every DNS
 answer as a separately load-balanced host.
 
-The current Go demo is closer to this shape because it stores one `HostPtr` per logical name. The
+The current Go demo is closer to this shape because it stores one host handle per logical name. The
 demo uses fixed addresses and does not perform DNS resolution.
 
 ### Dynamic forward proxy
@@ -121,7 +121,7 @@ A dynamic-module cluster is appropriate when the module supplies the endpoint in
 custom selection policy. The module can use identifiers that Envoy cannot infer, such as a service
 name, shard ID, tenant, or control-plane endpoint ID.
 
-The module should return the exact stored `HostPtr` from `ChooseHost`. It should not convert the
+The module should return the exact stored host handle from `ChooseHost`. It should not convert the
 logical key back to an address and then ask Envoy to rediscover the host.
 
 ## Implementing Strict DNS semantics in Go
@@ -145,11 +145,11 @@ For example:
 
 ```text
 service-a.example
-  +-- (service-a.example, 192.0.2.10:443) -> HostPtr A1
-  +-- (service-a.example, 192.0.2.11:443) -> HostPtr A2
+  +-- (service-a.example, 192.0.2.10:443) -> host handle A1
+  +-- (service-a.example, 192.0.2.11:443) -> host handle A2
 
 service-b.example
-  +-- (service-b.example, 192.0.2.10:443) -> HostPtr B1
+  +-- (service-b.example, 192.0.2.10:443) -> host handle B1
 ```
 
 `A1` and `B1` intentionally remain distinct. The target name supplies their logical hostname and
@@ -161,7 +161,7 @@ A refresh cycle would:
 2. Normalize and deduplicate addresses only within that target's DNS answer.
 3. Build the desired `ResolvedHostKey -> HostSpec` snapshot.
 4. Schedule reconciliation on Envoy's main thread.
-5. Add new keys with the hostname-aware ABI and retain every returned `HostPtr`.
+5. Add new keys with the hostname-aware ABI and retain every returned host handle.
 6. Preserve pointers for unchanged keys.
 7. Remove disappeared keys by exact pointer.
 8. Publish one membership update for the batch.
@@ -199,7 +199,7 @@ Use:
 ## Invariants for module-owned host distribution
 
 1. A stable logical key, not an address, determines endpoint continuity.
-2. Every active logical endpoint retains its exact returned `HostPtr`.
+2. Every active logical endpoint retains its exact returned host handle.
 3. Shared addresses never use address lookup for selection or removal.
 4. Reconciliation is idempotent at the module's logical-key layer.
 5. Membership mutations occur on Envoy's main thread.

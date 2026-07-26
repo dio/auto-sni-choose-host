@@ -2,6 +2,10 @@
 
 Minimal dynamic-module cluster example for the `auto_host_sni` hostname ABI patch.
 
+The Go module imports Envoy's upstream dynamic-modules SDK package paths. Its
+`go.mod` uses a pinned replacement to the SDK work prepared on the `dio/envoy`
+fork; it does not use Transit.
+
 Patch/prototype context:
 https://gist.github.com/dio/965d1e555909c02013ca882a2b3caa78
 
@@ -34,11 +38,21 @@ binary:
    [demo build commit](https://github.com/dio/envoy/commit/ccd14092397c767ad680d28eb1782a871828f0db))
    changes only the new callback so a later
    logical host is not discarded merely because another host has the same
-   `IP:port`. In this mode the module retains each returned `HostPtr` and owns
-   logical deduplication. The legacy callback remains address-deduplicated.
+   `IP:port`. In this mode the module retains each returned host handle and owns
+   logical deduplication. The existing address-only callback remains
+   address-deduplicated.
 
 The first layer is sufficient for the default public-host demo. The optional
 shared-address scenario requires both layers.
+
+The Go cluster SDK support is prepared on
+[`dio/dynamic-module-go-cluster-sdk-hostnames`](https://github.com/dio/envoy/tree/dio/dynamic-module-go-cluster-sdk-hostnames)
+and pinned in `go.mod` at
+[`283a519e4f04`](https://github.com/dio/envoy/commit/283a519e4f04ff86de049647e17e946446b78247).
+It adds the upstream Go cluster interfaces and ABI bridge needed by this demo,
+including the post-initialization callback used by the incremental
+shared-address scenario. The replacement is compile-time only; the downloaded
+Envoy binaries still correspond to the C++ ABI patch layers described above.
 
 The patch does not add an xDS field or modify DNS behavior. Envoy already reads
 `HostDescription::hostname()` for `auto_host_sni` and
@@ -104,7 +118,7 @@ The important config is in `config/envoy.yaml.in`:
 Without the patched hostname ABI, runtime-added hosts do not provide the logical
 hostname that `auto_host_sni` needs.
 
-## Shared-address HostPtr scenario
+## Shared-address host-handle scenario
 
 The optional shared-address scenario demonstrates selecting two logical TLS
 sites that use the same `IP:port`. It relies on the additional Envoy change
@@ -165,9 +179,9 @@ sni=service-b.test
 ```
 
 This does not perform reverse DNS or map the address back to a logical name.
-The module keeps the `HostPtr` returned for each logical name and returns that
-exact pointer from `ChooseHost`. Envoy therefore has two distinct runtime host
-objects with the same socket address and different hostnames.
+The module keeps the `ClusterHostHandle` returned for each logical name and
+returns that exact handle from `ChooseHost`. Envoy therefore has two distinct
+runtime host objects with the same socket address and different hostnames.
 
 The scenario intentionally adds the hosts in two lifecycle batches:
 
@@ -175,10 +189,10 @@ The scenario intentionally adds the hosts in two lifecycle batches:
 2. `service-b.test` is added after server initialization, while
    `service-a.test` already owns `127.0.0.1:18443`.
 
-This covers the incremental shared-address case. The module keys its `HostSet`
-by logical name, retains both returned `HostPtr` values, and never relies on
-address lookup to distinguish the hosts. Mutable DNS refresh under a stable
-logical host identity is outside this scenario.
+This covers the incremental shared-address case. The module keys its host map
+by logical name, retains both returned `ClusterHostHandle` values, and never
+relies on address lookup to distinguish the hosts. Mutable DNS refresh under a
+stable logical host identity is outside this scenario.
 
 See [Cluster host identity and DNS ownership](docs/cluster-host-identity.md) for
 the ownership boundary, comparison with Strict DNS and DFP, and a design sketch

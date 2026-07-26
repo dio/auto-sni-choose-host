@@ -4,7 +4,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/dio/transit/up"
+	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
 )
 
 func TestClusterIncrementalSharedAddressHosts(t *testing.T) {
@@ -15,6 +15,7 @@ func TestClusterIncrementalSharedAddressHosts(t *testing.T) {
 		headerName:     "x-target-host",
 		defaultKey:     "service-a.test",
 		incrementalAdd: true,
+		hostOrder:      []string{"service-a.test", "service-b.test"},
 		byName: map[string]endpoint{
 			"service-a.test": {
 				name:     "service-a.test",
@@ -29,46 +30,46 @@ func TestClusterIncrementalSharedAddressHosts(t *testing.T) {
 		},
 	}
 	handle := newRecordingClusterHandle()
-	moduleCluster := (&configFactory{config: config}).NewCluster(handle)
+	moduleCluster := (&configFactory{config: config}).Create(handle)
 
-	moduleCluster.Init(handle)
+	moduleCluster.OnInit()
 	if !handle.preInitComplete {
-		t.Fatal("Init did not complete cluster pre-initialization")
+		t.Fatal("OnInit did not complete cluster pre-initialization")
 	}
 	if got := len(handle.added); got != 1 {
 		t.Fatalf("Init AddHosts calls = %d, want 1", got)
 	}
 	assertHostSpec(t, handle.added[0], address, "service-a.test")
 
-	moduleCluster.ServerInitialized(handle)
+	moduleCluster.OnServerInitialized()
 	if got := len(handle.added); got != 2 {
 		t.Fatalf("total AddHosts calls = %d, want 2", got)
 	}
 	assertHostSpec(t, handle.added[1], address, "service-b.test")
 
-	lb := moduleCluster.NewClusterLB()
-	serviceA, _ := lb.ChooseHost(nil, testClusterLBContext{
+	lb := moduleCluster.NewLoadBalancer()
+	serviceA := lb.ChooseHost(testClusterLBContext{
 		headers: map[string]string{"x-target-host": "service-a.test"},
 	})
-	serviceB, _ := lb.ChooseHost(nil, testClusterLBContext{
+	serviceB := lb.ChooseHost(testClusterLBContext{
 		headers: map[string]string{"x-target-host": "service-b.test"},
 	})
 	if serviceA == nil || serviceB == nil {
 		t.Fatalf("ChooseHost returned nil: service-a=%p service-b=%p", serviceA, serviceB)
 	}
 	if serviceA == serviceB {
-		t.Fatal("logical hosts sharing an address returned the same HostPtr")
+		t.Fatal("logical hosts sharing an address returned the same host handle")
 	}
 
-	fallback, _ := lb.ChooseHost(nil, testClusterLBContext{
+	fallback := lb.ChooseHost(testClusterLBContext{
 		headers: map[string]string{"x-target-host": "unknown.test"},
 	})
 	if fallback != serviceA {
-		t.Fatalf("unknown target returned %p, want default HostPtr %p", fallback, serviceA)
+		t.Fatalf("unknown target returned %p, want default host handle %p", fallback, serviceA)
 	}
 }
 
-func assertHostSpec(t *testing.T, specs []up.HostSpec, address, hostname string) {
+func assertHostSpec(t *testing.T, specs []shared.ClusterHostSpec, address, hostname string) {
 	t.Helper()
 
 	if len(specs) != 1 {
@@ -83,53 +84,57 @@ func assertHostSpec(t *testing.T, specs []up.HostSpec, address, hostname string)
 }
 
 type recordingClusterHandle struct {
-	added           [][]up.HostSpec
+	added           [][]shared.ClusterHostSpec
 	hostStorage     []*byte
 	preInitComplete bool
 }
 
 func newRecordingClusterHandle() *recordingClusterHandle {
 	return &recordingClusterHandle{
-		added:       [][]up.HostSpec{},
+		added:       [][]shared.ClusterHostSpec{},
 		hostStorage: []*byte{},
 	}
 }
 
-func (h *recordingClusterHandle) AddHosts(specs []up.HostSpec) []up.HostPtr {
-	copiedSpecs := append([]up.HostSpec{}, specs...)
+func (h *recordingClusterHandle) AddHosts(
+	specs []shared.ClusterHostSpec,
+) ([]shared.ClusterHostHandle, bool) {
+	copiedSpecs := append([]shared.ClusterHostSpec{}, specs...)
 	h.added = append(h.added, copiedSpecs)
 
-	hosts := make([]up.HostPtr, 0, len(specs))
+	hosts := make([]shared.ClusterHostHandle, 0, len(specs))
 	for range specs {
 		storage := new(byte)
 		h.hostStorage = append(h.hostStorage, storage)
-		hosts = append(hosts, up.HostPtr(unsafe.Pointer(storage)))
+		hosts = append(hosts, shared.ClusterHostHandle(unsafe.Pointer(storage)))
 	}
-	return hosts
+	return hosts, true
 }
 
-func (*recordingClusterHandle) RemoveHosts([]up.HostPtr) {}
-
-func (*recordingClusterHandle) UpdateHostHealth(up.HostPtr, up.HostHealth) {}
-
-func (*recordingClusterHandle) FindHostByAddress(string) up.HostPtr {
-	return nil
+func (*recordingClusterHandle) UpdateHostHealth(
+	shared.ClusterHostHandle,
+	shared.ClusterHostHealth,
+) bool {
+	return true
 }
 
 func (h *recordingClusterHandle) PreInitComplete() {
 	h.preInitComplete = true
 }
 
-func (*recordingClusterHandle) Schedule(callback func()) {
-	callback()
-}
-
 type testClusterLBContext struct {
-	up.ClusterLBContext
 	headers map[string]string
 }
 
-func (c testClusterLBContext) GetHeader(name string) (string, bool) {
+func (c testClusterLBContext) GetDownstreamHeader(
+	name string,
+) (shared.UnsafeEnvoyBuffer, bool) {
 	value, ok := c.headers[name]
-	return value, ok
+	if !ok {
+		return shared.UnsafeEnvoyBuffer{}, false
+	}
+	return shared.UnsafeEnvoyBuffer{
+		Ptr: unsafe.StringData(value),
+		Len: uint64(len(value)),
+	}, true
 }

@@ -6,7 +6,8 @@ import (
 	"net"
 	"strings"
 
-	"github.com/dio/transit/up"
+	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
+	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
 )
 
 const ClusterName = "auto-sni-choose-host"
@@ -31,84 +32,116 @@ type endpoint struct {
 }
 
 func init() {
-	up.RegisterCluster(ClusterName, factory{})
+	sdk.RegisterClusterConfigFactories(map[string]shared.ClusterConfigFactory{
+		ClusterName: factory{},
+	})
 }
 
 type factory struct{}
 
-func (factory) Create(raw []byte) (up.ClusterConfigFactory, error) {
+func (factory) Create(raw []byte) (shared.ClusterFactory, error) {
 	cfg, err := parseConfig(raw)
 	if err != nil {
 		return nil, err
 	}
-	return configFactory{config: cfg}, nil
+	return &configFactory{config: cfg}, nil
 }
 
 type configFactory struct {
+	shared.EmptyClusterFactory
 	config parsedConfig
 }
 
-func (f configFactory) NewCluster(handle up.ClusterHandle) up.Cluster {
+func (f configFactory) Create(handle shared.ClusterHandle) shared.Cluster {
 	return &cluster{
+		handle: handle,
 		config: f.config,
-		hosts:  up.NewHostSet[string](handle),
+		hosts:  make(map[string]shared.ClusterHostHandle),
 	}
 }
-
-func (configFactory) Close() {}
 
 type parsedConfig struct {
 	headerName     string
 	defaultKey     string
 	incrementalAdd bool
+	hostOrder      []string
 	byName         map[string]endpoint
 }
 
 type cluster struct {
+	shared.EmptyCluster
+
+	handle shared.ClusterHandle
 	config parsedConfig
-	hosts  *up.HostSet[string]
+	hosts  map[string]shared.ClusterHostHandle
 }
 
-func (c *cluster) Init(h up.ClusterHandle) {
+func (c *cluster) OnInit() {
 	if c.config.incrementalAdd {
-		c.hosts.Apply(c.config.hostSnapshot(c.config.defaultKey))
+		c.addHosts(c.config.defaultKey)
 	} else {
-		c.hosts.Apply(c.config.hostSnapshot())
+		c.addHosts(c.config.hostOrder...)
 	}
 
-	h.PreInitComplete()
+	c.handle.PreInitComplete()
 }
 
-func (c *cluster) NewClusterLB() up.ClusterLB {
+func (c *cluster) NewLoadBalancer() shared.ClusterLoadBalancer {
 	return &clusterLB{config: c.config, hosts: c.hosts}
 }
 
-func (c *cluster) ServerInitialized(up.ClusterHandle) {
+func (c *cluster) OnServerInitialized() {
 	if c.config.incrementalAdd {
-		c.hosts.Apply(c.config.hostSnapshot())
+		c.addHosts(c.config.hostOrder...)
 	}
 }
 
-func (*cluster) DrainStarted(up.ClusterHandle) {}
-func (*cluster) Close()                        {}
+func (c *cluster) addHosts(names ...string) {
+	pendingNames := make([]string, 0, len(names))
+	specs := make([]shared.ClusterHostSpec, 0, len(names))
+	for _, name := range names {
+		if c.hosts[name] != nil {
+			continue
+		}
+		ep := c.config.byName[name]
+		pendingNames = append(pendingNames, name)
+		specs = append(specs, shared.ClusterHostSpec{
+			Address:  ep.address,
+			Hostname: ep.hostname,
+			Weight:   1,
+		})
+	}
+	if len(specs) == 0 {
+		return
+	}
 
-func (*cluster) Shutdown(_ up.ClusterHandle, done func()) {
-	done()
+	hosts, ok := c.handle.AddHosts(specs)
+	if !ok {
+		return
+	}
+	for i, host := range hosts {
+		if host == nil {
+			continue
+		}
+		c.hosts[pendingNames[i]] = host
+		c.handle.UpdateHostHealth(host, shared.ClusterHostHealthy)
+	}
 }
 
 type clusterLB struct {
-	up.EmptyClusterLB
+	shared.EmptyClusterLoadBalancer
 
 	config parsedConfig
-	hosts  *up.HostSet[string]
+	hosts  map[string]shared.ClusterHostHandle
 }
 
-func (lb *clusterLB) ChooseHost(_ up.ClusterLBHandle, ctx up.ClusterLBContext) (up.HostPtr, *up.ClusterLBCompletion) {
+func (lb *clusterLB) ChooseHost(ctx shared.ClusterLoadBalancerContext) shared.ClusterHostHandle {
 	target := lb.config.defaultKey
-	if value, ok := ctx.GetHeader(lb.config.headerName); ok {
-		value = normalizeKey(value)
-		if value != "" {
-			target = value
+	if ctx != nil {
+		if value, ok := ctx.GetDownstreamHeader(lb.config.headerName); ok {
+			if valueString := normalizeKey(value.ToString()); valueString != "" {
+				target = valueString
+			}
 		}
 	}
 
@@ -116,11 +149,7 @@ func (lb *clusterLB) ChooseHost(_ up.ClusterLBHandle, ctx up.ClusterLBContext) (
 		target = lb.config.defaultKey
 	}
 
-	host, ok := lb.hosts.Get(target)
-	if !ok {
-		return nil, nil
-	}
-	return host, nil
+	return lb.hosts[target]
 }
 
 func parseConfig(raw []byte) (parsedConfig, error) {
@@ -138,18 +167,22 @@ func parseConfig(raw []byte) (parsedConfig, error) {
 		return parsedConfig{}, fmt.Errorf("hosts must not be empty")
 	}
 
+	hostOrder := make([]string, 0, len(cfg.Hosts))
 	byName := make(map[string]endpoint, len(cfg.Hosts))
 	for _, host := range cfg.Hosts {
 		ep, err := parseHost(host)
 		if err != nil {
 			return parsedConfig{}, err
 		}
+		if _, exists := byName[ep.name]; !exists {
+			hostOrder = append(hostOrder, ep.name)
+		}
 		byName[ep.name] = ep
 	}
 
 	defaultKey := normalizeKey(cfg.Default)
 	if defaultKey == "" {
-		defaultKey = normalizeKey(cfg.Hosts[0].Name)
+		defaultKey = hostOrder[0]
 	}
 	if _, ok := byName[defaultKey]; !ok {
 		return parsedConfig{}, fmt.Errorf("default host %q is not in hosts", cfg.Default)
@@ -159,28 +192,9 @@ func parseConfig(raw []byte) (parsedConfig, error) {
 		headerName:     strings.ToLower(cfg.HeaderName),
 		defaultKey:     defaultKey,
 		incrementalAdd: cfg.IncrementalAdd,
+		hostOrder:      hostOrder,
 		byName:         byName,
 	}, nil
-}
-
-func (c parsedConfig) hostSnapshot(names ...string) up.HostSnapshot[string] {
-	if len(names) == 0 {
-		names = make([]string, 0, len(c.byName))
-		for name := range c.byName {
-			names = append(names, name)
-		}
-	}
-
-	snapshot := make(up.HostSnapshot[string], len(names))
-	for _, name := range names {
-		ep := c.byName[name]
-		snapshot[name] = up.HostSpec{
-			Address:  ep.address,
-			Hostname: ep.hostname,
-			Weight:   1,
-		}
-	}
-	return snapshot
 }
 
 func parseHost(host HostConfig) (endpoint, error) {
