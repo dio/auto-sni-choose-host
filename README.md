@@ -68,6 +68,11 @@ The repository has two patch-specific release pages:
   `envoy-<os>-<arch>-runtime-hostnames-shared-address`, built from the base
   patch plus the stacked shared-address branch.
 
+The published `darwin-arm64` assets are optimized builds with Wasm disabled
+and require macOS 13.3 or later. The `linux-amd64` assets are fastbuild
+binaries. These binaries are for reproducing the demos, not for production
+deployment.
+
 Override the trust bundle if your platform uses a different path:
 
 ```sh
