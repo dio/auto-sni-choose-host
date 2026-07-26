@@ -17,15 +17,21 @@ handoff, and no upstream HTTP filters.
 
 ## Envoy patch
 
-The patch is split into two reviewable Envoy branches:
+The patch is split into two reviewable Envoy branches. Each branch link follows
+its current tip; the commit link pins the source used for the downloadable demo
+binary:
 
-1. **[Runtime logical hostnames](https://github.com/dio/envoy/tree/dio/dynamic-module-runtime-hostnames-base)**
+1. **Runtime logical hostnames**
+   ([branch tip](https://github.com/dio/envoy/tree/dio/dynamic-module-runtime-hostnames-base),
+   [demo build commit](https://github.com/dio/envoy/commit/cabe9883039d77b05017587d1c9a1ed5af116e03))
    adds
    `envoy_dynamic_module_callback_cluster_add_hosts_with_hostnames`. A module
    passes the concrete `IP:port` used for the connection separately from the
    logical hostname stored on the runtime `Host`. Existing address-only callers
    keep their synthesized hostname and existing deduplication behavior.
-2. **[Shared-address logical hosts](https://github.com/dio/envoy/tree/dio/dynamic-module-shared-address-hosts)**
+2. **Shared-address logical hosts**
+   ([branch tip](https://github.com/dio/envoy/tree/dio/dynamic-module-shared-address-hosts),
+   [demo build commit](https://github.com/dio/envoy/commit/ccd14092397c767ad680d28eb1782a871828f0db))
    changes only the new callback so a later
    logical host is not discarded merely because another host has the same
    `IP:port`. In this mode the module retains each returned `HostPtr` and owns
